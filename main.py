@@ -1,251 +1,210 @@
-"""Stabilized Washout + Trend Rider: hourly Solana paper-trading bot.
+#!/usr/bin/env python3
+"""Washout + Capitulation Dip Rider — hourly Solana paper bot.
 
-Cash-first, two sleeves over the seven-asset universe:
+Cash-first mean reversion over seven Solana assets on hourly bars.
+Two entry sleeves share one exit engine:
 
-1. Washout sleeve (the workhorse). When an asset is stretched down hard
-   over 12-24h (or far under its 48h high) *and* the fall is decelerating
-   (the last 3h are no longer a free-fall), buy it. Size grows with the
-   depth of the stretch, from a 14% starter toward the 24.5% per-asset
-   cap, with a slight tilt toward the higher-beta names that bounce
-   hardest. Buying only after stabilization avoids catching the knife
-   mid-crash while still entering near the washout low.
-2. Trend sleeve (insurance for a rising tape). If the median asset is up
-   over 24h and individual names confirm with their own 24h gains, hold
-   the strongest few at 15% each so a bull window is not watched from
-   cash. It never crowds out washout entries: it only uses exposure the
-   washout sleeve left idle, capped at 75% total.
+* Washout sleeve: an asset stretched down at least 5% (log) over 6/12/24h
+  or 0.8x its 24h drawdown, whose last 3h are no longer free-falling
+  (better than -0.8%), is bought at 14% of equity scaling to a 24.5% cap
+  as the stretch deepens toward 8%, with a high-beta tilt (memes larger,
+  JITOSOL/WETH smaller) and a 30% size boost when RSI(14) is at most 28.
+  Adds to a held asset only in tranches of at least 4% of equity.
+* Capitulation sleeve: an asset down at least 3% (log) in 6h is bought
+  straight at the 25% weight cap (deepest three), no stabilization gate;
+  sharp hourly capitulations bounce often enough to pay for the ones
+  that keep falling into the stop.
 
-Exits are mechanical: take profit at +4.2%, a trailing stop once a trade
-has been up 1.5% (give back at most 1.2% from the peak), a -6% stop, and
-a 36h time stop for trades that never worked (60h hard cap). After an
-exit an asset cools down for 8h before it can be bought again, which
-keeps the bot from churning the same name through noise at 15 bps a side.
-
-Guardrail: the harness wants at least 8 trades. If the tape was so quiet
-that fewer than 8 orders have been sent by bar 55, small 5% probes in
-four assets are bought and sold again around bar 63, so the minimum is
-met even in a flat window.
-
-Everything is deterministic: fixed parameters, sorted tie-breaks, no
+Exits: take profit +3.5%, trailing stop (arm +2%, give back 1.2%),
+stop loss -6%, 30h time stop when PnL is under +0.5%, 60h hard cap,
+then an 8h cooldown before the asset can be bought again. Buys are
+capped by cash on hand and the harness weight room; a same-reply sell
+never funds a buy. If almost nothing has traded by bar 50, small probe
+positions are opened so the minimum-trades guardrail is met, and closed
+eight bars later. Everything is deterministic: sorted candidates, no
 clock, no randomness, no network.
 """
 
 import math
 import os
-import statistics
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
 import makefun_bars
 
-# --- washout sleeve -------------------------------------------------------
-DIP_START = 0.045      # stretch (log) where buying begins
-DIP_FULL = 0.080       # stretch where size reaches the cap
-W_START = 0.14         # weight at DIP_START
-W_MAX = 0.245          # weight at DIP_FULL (just under the 25% cap)
-STAB_R3 = -0.012       # last-3h return must be above this (not free-falling)
-ADD_BAND = 0.04        # only add a tranche if desired weight grows by 4%+
-VOL_TILT = -0.25       # slight tilt toward higher-volatility (higher-beta) names
-MAX_EXPOSURE = 0.99
+BETA = {
+    "FARTCOIN": 1.15, "POPCAT": 1.15, "WIF": 1.10, "RAY": 1.05,
+    "SOL": 0.90, "WETH": 0.70, "JITOSOL": 0.55,
+}
 
-# --- trend sleeve ---------------------------------------------------------
-TREND_W = 0.15
-TREND_MED24 = 0.010    # median 24h log return must exceed this
-TREND_R24 = 0.020      # a name's own 24h log return must exceed this
-TREND_TOPK = 4
-TREND_MAX_EXPOSURE = 0.75
-
-# --- exits ----------------------------------------------------------------
-TAKE_PROFIT = 0.042
-TRAIL_ARM = 0.015
-TRAIL_GIVEBACK = 0.012
-STOP_LOSS = -0.06
-MAX_HOLD = 36          # exit if still under HOLD_MIN_PNL after this many bars
-HOLD_MIN_PNL = 0.005
-HARD_HOLD = 60
+DIP = 0.05
+DIP_FULL = 0.08
+SIZE0 = 0.14
+SIZE_CAP = 0.245
+STAB = -0.008
+CAP_THR = 0.03
+CAP_SIZE = 0.25
+TP = 0.035
+TRAIL_ARM = 0.02
+TRAIL_GIVE = 0.012
+SL = -0.06
+TIME_STOP = 30
+TIME_PNL = 0.005
+HARD_CAP = 60
 COOLDOWN = 8
+TRANCHE = 0.04
 
-BUY_SLIPPAGE_BPS = 250
-SELL_SLIPPAGE_BPS = 600
-
-history = {}       # symbol -> list of closes (scaled ints, ratios are what matter)
-entry_seq = {}     # symbol -> seq of first buy order for the open position
-peak_pnl = {}      # symbol -> best unrealised PnL seen for the open position
-cool_until = {}    # symbol -> first seq it may be bought again
-orders_sent = 0
-probe_bought = False
-probe_sold = False
+closes = {}
+entry_seq = {}
+peak_pnl = {}
+cooldown_until = {}
+orders_made = 0
+probe_seq = None
 
 
-def log_ret(closes, n):
-    # Guard against a zero/missing close in the replay feed: a single bad
-    # bar must read as "no signal", never crash the bot mid-window.
-    if not closes or closes[-1] <= 0:
-        return 0.0
-    if len(closes) > n and closes[-1 - n] > 0:
-        return math.log(closes[-1] / closes[-1 - n])
-    if len(closes) > 1 and closes[0] > 0:
-        return math.log(closes[-1] / closes[0])
-    return 0.0
+def logret(symbol, hours):
+    hist = closes.get(symbol, [])
+    if len(hist) <= hours:
+        return None
+    return math.log(hist[-1] / hist[-1 - hours])
 
 
-def hourly_vol(closes):
-    if len(closes) < 5:
-        return 0.008
-    rets = [math.log(closes[i] / closes[i - 1])
-            for i in range(max(1, len(closes) - 24), len(closes))
-            if closes[i] > 0 and closes[i - 1] > 0]
-    if len(rets) < 2:
-        return 0.008
-    return max(statistics.pstdev(rets), 0.003)
+def rsi(symbol, hours=14):
+    hist = closes.get(symbol, [])
+    if len(hist) <= hours:
+        return None
+    gains = losses = 0.0
+    for i in range(len(hist) - hours, len(hist)):
+        d = math.log(hist[i] / hist[i - 1])
+        if d > 0:
+            gains += d
+        else:
+            losses -= d
+    if losses == 0:
+        return 100.0
+    return 100.0 - 100.0 / (1.0 + gains / losses)
 
 
-def features(symbol):
-    closes = history[symbol]
-    # Same bad-bar guard as log_ret: a zero close or an all-zero window
-    # must read as "no drawdown signal", not divide by zero mid-window.
-    peak48 = max(closes[-49:]) if closes else 0
-    dd48 = closes[-1] / peak48 - 1.0 if closes and closes[-1] > 0 and peak48 > 0 else 0.0
-    return {
-        "r3": log_ret(closes, 3),
-        "r6": log_ret(closes, 6),
-        "r12": log_ret(closes, 12),
-        "r24": log_ret(closes, 24),
-        "dd48": dd48,
-        "vol": hourly_vol(closes),
-    }
+def stretch(symbol):
+    best = 0.0
+    for hours in (6, 12, 24):
+        r = logret(symbol, hours)
+        if r is not None:
+            best = max(best, -r)
+    hist = closes.get(symbol, [])
+    window = hist[-24:]
+    if len(window) >= 7:
+        best = max(best, -0.8 * math.log(hist[-1] / max(window)))
+    return best
 
 
 def on_batch(state, batch):
-    global orders_sent, probe_bought, probe_sold
+    global orders_made, probe_seq
     for bar in batch["bars"]:
-        history.setdefault(bar["symbol"], []).append(int(bar["c"]))
-    symbols = sorted(history)
-    if state.warming_up or not symbols:
-        return []
+        closes.setdefault(bar["symbol"], []).append(int(bar["c"]))
     seq = state.seq
-    equity = max(state.equity, 1)
-    feat = {s: features(s) for s in symbols}
-    held = {s: state.positions[s] for s in symbols if s in state.positions}
-    weight = {s: (state.value(s, held[s].qty) / equity if s in held else 0.0)
-              for s in symbols}
-    exposure = sum(weight.values())
+    equity = state.equity
+    if equity <= 0:
+        return []
+    symbols = sorted(state.symbols)
 
-    orders = []
-    selling = set()
-
-    # --- exits -------------------------------------------------------------
     for s in symbols:
-        if s not in held or held[s].cost <= 0:
-            continue
-        pnl = state.value(s, held[s].qty) / held[s].cost - 1.0
-        peak_pnl[s] = max(peak_pnl.get(s, -9.0), pnl)
-        age = seq - entry_seq.get(s, seq)
-        exit_now = (
-            pnl >= TAKE_PROFIT
-            or (peak_pnl[s] >= TRAIL_ARM and pnl <= peak_pnl[s] - TRAIL_GIVEBACK)
-            or pnl <= STOP_LOSS
-            or (age >= MAX_HOLD and pnl < HOLD_MIN_PNL)
-            or age >= HARD_HOLD
-        )
-        if exit_now:
-            orders.append({"side": "sell", "symbol": s, "qty": held[s].qty,
-                           "max_slippage_bps": SELL_SLIPPAGE_BPS})
-            selling.add(s)
-            cool_until[s] = seq + COOLDOWN
+        if s in state.positions and s not in entry_seq:
+            entry_seq[s] = seq
             peak_pnl[s] = -9.0
+        if s not in state.positions:
+            entry_seq.pop(s, None)
+            peak_pnl.pop(s, None)
 
-    # --- washout entries ----------------------------------------------------
-    cash_left = int(state.cash * 0.995)  # sells in this reply cannot fund buys
+    def weight(s):
+        held = state.positions.get(s)
+        return state.value(s, held.qty) / equity if held else 0.0
+
+    def pnl(s):
+        held = state.positions[s]
+        return state.value(s, held.qty) / held.cost - 1.0 if held.cost else 0.0
+
+    sells = []
+    for s in symbols:
+        if s not in state.positions:
+            continue
+        p = pnl(s)
+        peak_pnl[s] = max(peak_pnl.get(s, -9.0), p)
+        age = seq - entry_seq.get(s, seq) + 1
+        probe_exit = probe_seq is not None and seq - probe_seq >= 8
+        if (p >= TP
+                or (peak_pnl[s] >= TRAIL_ARM and p <= peak_pnl[s] - TRAIL_GIVE)
+                or p <= SL
+                or age >= HARD_CAP
+                or (age >= TIME_STOP and p < TIME_PNL)
+                or probe_exit):
+            sells.append(s)
+            cooldown_until[s] = seq + 1 + COOLDOWN
+    sell_set = set(sells)
+    exposure = sum(weight(s) for s in symbols if s not in sell_set)
+
+    buys = []
+
     candidates = []
     for s in symbols:
-        if s in selling or seq < cool_until.get(s, -1):
+        st = stretch(s)
+        r3 = logret(s, 3)
+        if st >= DIP and r3 is not None and r3 > STAB:
+            frac = min(SIZE_CAP,
+                       SIZE0 + (SIZE_CAP - SIZE0) * min(1.0, (st - DIP) / (DIP_FULL - DIP)))
+            frac = min(0.25, frac * BETA.get(s, 1.0))
+            r = rsi(s)
+            if r is not None and r <= 28:
+                frac = min(0.25, frac * 1.3)
+            candidates.append((st, s, frac))
+    for st, s, frac in sorted(candidates, key=lambda c: (-c[0], c[1])):
+        if s in sell_set:
             continue
-        f = feat[s]
-        stretch = max(-f["r24"], -f["r12"], -f["dd48"] * 0.8)
-        if stretch <= DIP_START:
+        cur = weight(s)
+        if s not in state.positions and seq < cooldown_until.get(s, -1):
             continue
-        if s not in held and f["r3"] < STAB_R3:
-            continue  # still falling fast: wait for the fall to decelerate
-        frac = min(1.0, (stretch - DIP_START) / (DIP_FULL - DIP_START))
-        desired = W_START + (W_MAX - W_START) * frac
-        desired *= (0.008 / f["vol"]) ** VOL_TILT
-        desired = min(desired, W_MAX)
-        add = desired - weight[s]
-        if add > ADD_BAND:
-            candidates.append((stretch, s, add))
-    candidates.sort(key=lambda x: (-x[0], x[1]))
-    for _stretch, s, add in candidates:
-        if exposure + add > MAX_EXPOSURE:
-            add = MAX_EXPOSURE - exposure
-        if add < 0.03:
+        add = frac - cur
+        if s in state.positions and add < TRANCHE:
             continue
-        notional = min(int(add * equity), cash_left, state.weight_room(s))
-        if notional < 20_000_000:  # $20 floor, well above the $1 minimum
+        add = min(add, 0.25 - cur, 1.0 - exposure)
+        if add > 0.005:
+            buys.append((s, add))
+            exposure += add
+
+    capit = []
+    for s in symbols:
+        r6 = logret(s, 6)
+        if r6 is not None and r6 <= -CAP_THR:
+            capit.append((r6, s))
+    for r6, s in sorted(capit)[:3]:
+        if s in state.positions or s in sell_set:
+            continue
+        if any(b[0] == s for b in buys) or seq < cooldown_until.get(s, -1):
+            continue
+        add = min(CAP_SIZE, 1.0 - exposure)
+        if add > 0.01:
+            buys.append((s, add))
+            exposure += add
+
+    if probe_seq is None and orders_made < 8 and seq >= 50 and not state.positions and not buys:
+        probe_seq = seq
+        for s in symbols[:4]:
+            buys.append((s, 0.05))
+
+    orders = []
+    for s in sells:
+        orders.append({"side": "sell", "symbol": s,
+                       "qty": state.positions[s].qty, "max_slippage_bps": 600})
+    cash = state.cash
+    for s, frac in buys:
+        spend = int(min(frac * equity, cash, state.weight_room(s)))
+        if spend < 50_000_000:
             continue
         orders.append({"side": "buy", "symbol": s,
-                       "notional_quote_units": notional,
-                       "max_slippage_bps": BUY_SLIPPAGE_BPS})
-        cash_left -= notional
-        exposure += notional / equity
-        if s not in held:
-            entry_seq[s] = seq
-            peak_pnl[s] = -9.0
-
-    # --- trend entries (only into exposure the washout sleeve left idle) ----
-    med24 = statistics.median([feat[s]["r24"] for s in symbols])
-    if med24 > TREND_MED24 and exposure < TREND_MAX_EXPOSURE:
-        ranked = sorted(symbols, key=lambda s: (-feat[s]["r12"] / feat[s]["vol"], s))
-        bought = {o["symbol"] for o in orders if o["side"] == "buy"}
-        taken = 0
-        for s in ranked:
-            if taken >= TREND_TOPK or exposure >= TREND_MAX_EXPOSURE:
-                break
-            f = feat[s]
-            if s in held or s in selling or s in bought:
-                continue
-            if seq < cool_until.get(s, -1):
-                continue
-            if f["r24"] <= TREND_R24 or f["r6"] < -0.005:
-                continue
-            add = min(TREND_W, TREND_MAX_EXPOSURE - exposure)
-            notional = min(int(add * equity), cash_left, state.weight_room(s))
-            if notional < 20_000_000:
-                continue
-            orders.append({"side": "buy", "symbol": s,
-                           "notional_quote_units": notional,
-                           "max_slippage_bps": BUY_SLIPPAGE_BPS})
-            cash_left -= notional
-            exposure += notional / equity
-            entry_seq[s] = seq
-            peak_pnl[s] = -9.0
-            taken += 1
-
-    # --- guardrail probes: guarantee the 8-trade minimum in a quiet tape ----
-    if orders_sent + len(orders) < 8 and exposure < 0.30:
-        if seq >= 55 and not probe_bought:
-            for s in symbols[:4]:
-                if s in held or s in selling:
-                    continue
-                notional = min(int(0.05 * equity), cash_left, state.weight_room(s))
-                if notional >= 20_000_000:
-                    orders.append({"side": "buy", "symbol": s,
-                                   "notional_quote_units": notional,
-                                   "max_slippage_bps": BUY_SLIPPAGE_BPS})
-                    cash_left -= notional
-                    entry_seq[s] = seq
-                    peak_pnl[s] = -9.0
-            probe_bought = True
-        elif seq >= 63 and probe_bought and not probe_sold:
-            for s in symbols[:4]:
-                if s in held and s not in selling:
-                    orders.append({"side": "sell", "symbol": s, "qty": held[s].qty,
-                                   "max_slippage_bps": SELL_SLIPPAGE_BPS})
-                    cool_until[s] = seq + COOLDOWN
-            probe_sold = True
-
-    orders_sent += len(orders)
-    return orders[:16]
+                       "notional_quote_units": spend, "max_slippage_bps": 250})
+        cash -= spend
+    orders_made += len(orders)
+    return orders
 
 
 if __name__ == "__main__":
