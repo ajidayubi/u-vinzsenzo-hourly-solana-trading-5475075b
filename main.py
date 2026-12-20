@@ -102,12 +102,16 @@ def hourly_vol(closes):
 
 def features(symbol):
     closes = history[symbol]
+    # Same bad-bar guard as log_ret: a zero close or an all-zero window
+    # must read as "no drawdown signal", not divide by zero mid-window.
+    peak48 = max(closes[-49:]) if closes else 0
+    dd48 = closes[-1] / peak48 - 1.0 if closes and closes[-1] > 0 and peak48 > 0 else 0.0
     return {
         "r3": log_ret(closes, 3),
         "r6": log_ret(closes, 6),
         "r12": log_ret(closes, 12),
         "r24": log_ret(closes, 24),
-        "dd48": closes[-1] / max(closes[-49:]) - 1.0,
+        "dd48": dd48,
         "vol": hourly_vol(closes),
     }
 
