@@ -78,9 +78,13 @@ probe_sold = False
 
 
 def log_ret(closes, n):
-    if len(closes) > n:
+    # Guard against a zero/missing close in the replay feed: a single bad
+    # bar must read as "no signal", never crash the bot mid-window.
+    if not closes or closes[-1] <= 0:
+        return 0.0
+    if len(closes) > n and closes[-1 - n] > 0:
         return math.log(closes[-1] / closes[-1 - n])
-    if len(closes) > 1:
+    if len(closes) > 1 and closes[0] > 0:
         return math.log(closes[-1] / closes[0])
     return 0.0
 
@@ -89,7 +93,10 @@ def hourly_vol(closes):
     if len(closes) < 5:
         return 0.008
     rets = [math.log(closes[i] / closes[i - 1])
-            for i in range(max(1, len(closes) - 24), len(closes))]
+            for i in range(max(1, len(closes) - 24), len(closes))
+            if closes[i] > 0 and closes[i - 1] > 0]
+    if len(rets) < 2:
+        return 0.008
     return max(statistics.pstdev(rets), 0.003)
 
 
